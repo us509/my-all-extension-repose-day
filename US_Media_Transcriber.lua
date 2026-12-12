@@ -33,7 +33,7 @@ local cacheDir = (context.getExternalCacheDir() or context.getCacheDir()).getAbs
 
 -- ================= CONSTANTS =================
 local APP_NAME = "US Media Transcriber"
-local APP_VERSION = "2.3"
+local APP_VERSION = "2.4"
 local CREATOR_NAME = "Mohammad Usman"
 local WHATSAPP_LOCAL = "03261421100"
 local WHATSAPP_INTL = "923261421100"
@@ -98,11 +98,15 @@ local LANGUAGES = {
     { code = "sw",    name = "Swahili" },
 }
 
--- IPC paths for isolated background thread (zero screen reader freeze)
-local STOP_FLAG_PATH = cacheDir .. "/us_stop.flag"
-local PROG_IPC_PATH  = cacheDir .. "/us_prog.txt"
-local RES_IPC_PATH   = cacheDir .. "/us_res.json"
-local DIAG_LOG_PATH  = cacheDir .. "/us_transcriber_diag.log"
+-- Session Epoch ensures any zombie thread from a previous open exits cleanly
+local EPOCH_PATH    = cacheDir .. "/us_session_epoch.txt"
+local SESSION_EPOCH = tostring(System.currentTimeMillis())
+local DIAG_LOG_PATH = cacheDir .. "/us_transcriber_diag.log"
+
+pcall(function()
+    local f = io.open(EPOCH_PATH, "w")
+    if f then f:write(SESSION_EPOCH); f:close() end
+end)
 
 -- ================= LOAD SAVED SETTINGS =================
 local function getSavedPref(key, defaultVal)
@@ -127,6 +131,10 @@ local selectedLang = getSavedPref("language", "auto")
 local selectedMedia = nil
 local isRunning = false
 local pollSessionId = 0
+local activeRunId = nil
+local activeStopPath = nil
+local activeProgPath = nil
+local activeResPath = nil
 local previewPlayer = nil
 local mainDialog = nil
 local mainViews = {}
@@ -136,8 +144,9 @@ local showBrowseDialog
 local showMediaManagerDialog
 local showSettingsDialog
 
--- ================= AUTO CACHE & JUNK CLEANER =================
-local function cleanupTempCache(includeDiagLog)
+-- ================= SAFE CACHE & JUNK CLEANER =================
+local function cleanupTempCache(includeModelAndDiag, onlyOlderThanMs)
+    local nowMs = System.currentTimeMillis()
     pcall(function()
         local dir = File(cacheDir)
         local files = dir.listFiles()
@@ -146,13 +155,27 @@ local function cleanupTempCache(includeDiagLog)
                 local f = files[i]
                 if f ~= nil then
                     local name = tostring(f.getName() or "")
-                    if name:find("^us_vid_audio_")
+                    local isTemp = name:find("^us_vid_audio_")
                         or name:find("^us_chunk_")
-                        or name:find("^us_stop%.")
-                        or name:find("^us_prog%.")
-                        or name:find("^us_res%.")
-                        or (includeDiagLog and name == "us_transcriber_diag.log") then
-                        pcall(function() f.delete() end)
+                        or name:find("^us_stop_")
+                        or name:find("^us_prog_")
+                        or name:find("^us_res_")
+                        or name == "us_stop.flag"
+                        or name == "us_prog.txt"
+                        or name == "us_res.json"
+                    local isExtra = includeModelAndDiag and (
+                        name:find("^us_models_")
+                        or name == "us_transcriber_diag.log"
+                    )
+                    if isTemp or isExtra then
+                        local okAge = true
+                        if onlyOlderThanMs and onlyOlderThanMs > 0 then
+                            local age = nowMs - f.lastModified()
+                            if age < onlyOlderThanMs then okAge = false end
+                        end
+                        if okAge then
+                            pcall(function() f.delete() end)
+                        end
                     end
                 end
             end
@@ -160,8 +183,20 @@ local function cleanupTempCache(includeDiagLog)
     end)
 end
 
--- Clean any leftover temporary cache files immediately on startup
-cleanupTempCache(false)
+local function cleanupRunIpc(stopP, progP, resP)
+    if stopP then pcall(function() File(stopP).delete() end) end
+    if progP then
+        pcall(function() File(progP).delete() end)
+        pcall(function() File(progP .. ".tmp").delete() end)
+    end
+    if resP then
+        pcall(function() File(resP).delete() end)
+        pcall(function() File(resP .. ".tmp").delete() end)
+    end
+end
+
+-- Safely remove stale temp files older than 3 minutes on startup (never disrupts closing zombie threads)
+cleanupTempCache(false, 180000)
 
 -- ================= DIAGNOSTIC / ERROR REPORT SYSTEM =================
 local diagEvents = {}
@@ -177,7 +212,7 @@ local diagState = {
     lastHttpStatus = "None",
     lastCopyStatus = "None",
     lastWorkerMode = "None",
-    lastCacheCleanup = "Cleaned on startup",
+    lastCacheCleanup = "Safe cleanup on startup",
     lastError = "No errors recorded",
 }
 
@@ -260,7 +295,7 @@ local function buildDiagnosticReport()
     return table.concat(lines, "\n")
 end
 
-logDiag("INIT", APP_NAME .. " v" .. APP_VERSION .. " started")
+logDiag("INIT", APP_NAME .. " v" .. APP_VERSION .. " started (epoch " .. SESSION_EPOCH .. ")")
 
 -- ================= UI & ACCESSIBILITY HELPERS =================
 local function runOnUi(fn)
@@ -273,7 +308,6 @@ local function showToast(msg)
     end)
 end
 
--- Speaks cleanly through the active screen reader (Jieshuo) without any extra TTS engine
 local function announceSR(msg)
     if not msg or msg == "" then return end
     runOnUi(function()
@@ -283,7 +317,6 @@ local function announceSR(msg)
     end)
 end
 
--- Moves screen reader accessibility focus directly onto the top status bar
 local function moveFocusToStatus(speakFallback)
     runOnUi(function()
         local v = mainViews.statusText
@@ -304,7 +337,6 @@ local function moveFocusToStatus(speakFallback)
     end)
 end
 
--- Updates status bar text and optionally announces it to the screen reader
 local function updateStatus(msg, speakText)
     runOnUi(function()
         if mainViews.statusText then
@@ -470,22 +502,16 @@ local function stopPreview()
     end)
 end
 
-local function writeStopFlag()
+local function writeStopFlag(stopPath)
+    if not stopPath then return end
     pcall(function()
-        local f = io.open(STOP_FLAG_PATH, "w")
+        local f = io.open(stopPath, "w")
         if f then f:write("1"); f:close() end
     end)
 end
 
-local function clearIpcFiles()
-    pcall(function() File(STOP_FLAG_PATH).delete() end)
-    pcall(function() File(PROG_IPC_PATH).delete() end)
-    pcall(function() File(PROG_IPC_PATH .. ".tmp").delete() end)
-    pcall(function() File(RES_IPC_PATH).delete() end)
-    pcall(function() File(RES_IPC_PATH .. ".tmp").delete() end)
-end
-
 local function readTextFile(path)
+    if not path then return nil end
     local f = io.open(path, "r")
     if not f then return nil end
     local txt = f:read("*a")
@@ -547,8 +573,12 @@ local function loadDeviceMedia(mediaType)
     return list
 end
 
--- ================= ISOLATED BACKGROUND WORKER (ZERO UPVALUES, ZERO JIESHUO FREEZE) =================
-local function isolatedWorkerMain(a_path, a_is_video_int, a_dur_text, a_lang, a_lang_name, a_mode, a_groq_key, a_gemini_key, a_cache_dir, a_stop_path, a_prog_path, a_res_path)
+-- ================= ISOLATED BACKGROUND WORKER (UNIQUE SESSION, ZERO UPVALUES) =================
+local function isolatedWorkerMain(
+    a_run_id, a_epoch_path, a_epoch_val, a_path, a_is_video_int, a_dur_text,
+    a_lang, a_lang_name, a_mode, a_groq_key, a_gemini_key, a_cache_dir,
+    a_stop_path, a_prog_path, a_res_path
+)
     require "import"
     import "android.media.*"
     import "java.io.*"
@@ -568,6 +598,14 @@ local function isolatedWorkerMain(a_path, a_is_video_int, a_dur_text, a_lang, a_
 
     local lastPct = 0
 
+    local function readFileStr(p)
+        local f = io.open(p, "r")
+        if not f then return nil end
+        local s = f:read("*a")
+        f:close()
+        return s
+    end
+
     local function writeAtomic(dstPath, content)
         pcall(function()
             local tmp = dstPath .. ".tmp"
@@ -580,19 +618,29 @@ local function isolatedWorkerMain(a_path, a_is_video_int, a_dur_text, a_lang, a_
         end)
     end
 
+    local function isSessionStale()
+        if File(a_stop_path).exists() then return true end
+        local curEpoch = readFileStr(a_epoch_path)
+        if curEpoch and curEpoch ~= "" and curEpoch ~= a_epoch_val then
+            return true
+        end
+        return false
+    end
+
+    local function checkStop()
+        if isSessionStale() then
+            error("CANCELLED_BY_USER")
+        end
+    end
+
     local function setProgress(pct)
+        if isSessionStale() then return end
         local snapped = math.floor(pct / 5) * 5
         if snapped < 5 then snapped = 5 end
         if snapped > 95 then snapped = 95 end
         if snapped <= lastPct then return end
         lastPct = snapped
         writeAtomic(a_prog_path, tostring(lastPct) .. "|Processing: " .. tostring(lastPct) .. "% (" .. a_dur_text .. ")")
-    end
-
-    local function checkStop()
-        if File(a_stop_path).exists() then
-            error("CANCELLED_BY_USER")
-        end
     end
 
     local function getExt(p)
@@ -661,9 +709,35 @@ local function isolatedWorkerMain(a_path, a_is_video_int, a_dur_text, a_lang, a_
         return code, txt
     end
 
-    -- Built-in video audio extractor (no FFmpeg, CPU-friendly yields)
+    -- Model list local cache (6-hour TTL per API key suffix so requests start instantly)
+    local function keyTag(k)
+        if not k or #k < 6 then return tostring(k or "") end
+        return string.sub(k, -6)
+    end
+
+    local function loadModelCache(provider, apiKey)
+        local p = a_cache_dir .. "/us_models_" .. provider .. ".json"
+        local raw = readFileStr(p)
+        if not raw or raw == "" then return nil end
+        local ok, obj = pcall(cjson.decode, raw)
+        if ok and type(obj) == "table"
+            and obj.tag == keyTag(apiKey)
+            and obj.ts and (System.currentTimeMillis() - tonumber(obj.ts)) < (6 * 3600 * 1000) then
+            return obj
+        end
+        return nil
+    end
+
+    local function saveModelCache(provider, apiKey, payload)
+        payload.tag = keyTag(apiKey)
+        payload.ts = System.currentTimeMillis()
+        writeAtomic(a_cache_dir .. "/us_models_" .. provider .. ".json", cjson.encode(payload))
+    end
+
+    -- Built-in video audio extractor (unique run ID file, no FFmpeg)
     local function extractAudioFromVideo(videoPath)
-        local outPath = a_cache_dir .. "/us_vid_audio_" .. tostring(System.currentTimeMillis()) .. ".m4a"
+        checkStop()
+        local outPath = a_cache_dir .. "/us_vid_audio_" .. a_run_id .. ".m4a"
         pcall(function() File(outPath).delete() end)
 
         local extractor = MediaExtractor()
@@ -734,7 +808,7 @@ local function isolatedWorkerMain(a_path, a_is_video_int, a_dur_text, a_lang, a_
         end
     end
 
-    -- Silent large audio splitters for Groq (>24 MB)
+    -- Silent large audio splitters for Groq (>24 MB, unique run ID)
     local function splitM4a(srcPath, chunkDurSec)
         local chunks = {}
         local extractor = MediaExtractor()
@@ -765,7 +839,7 @@ local function isolatedWorkerMain(a_path, a_is_video_int, a_dur_text, a_lang, a_
         local partIdx = 1
 
         local function newMuxer(idx)
-            local p = a_cache_dir .. "/us_chunk_" .. tostring(idx) .. ".m4a"
+            local p = a_cache_dir .. "/us_chunk_" .. a_run_id .. "_" .. tostring(idx) .. ".m4a"
             pcall(function() File(p).delete() end)
             local mux = MediaMuxer(p, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
             local dt = mux.addTrack(trackFormat)
@@ -824,7 +898,7 @@ local function isolatedWorkerMain(a_path, a_is_video_int, a_dur_text, a_lang, a_
 
         local function openNext()
             if curOut then curOut.flush(); curOut.close() end
-            curPath = a_cache_dir .. "/us_chunk_" .. tostring(partIdx) .. ".mp3"
+            curPath = a_cache_dir .. "/us_chunk_" .. a_run_id .. "_" .. tostring(partIdx) .. ".mp3"
             pcall(function() File(curPath).delete() end)
             curOut = FileOutputStream(curPath)
             table.insert(chunks, curPath)
@@ -883,7 +957,7 @@ local function isolatedWorkerMain(a_path, a_is_video_int, a_dur_text, a_lang, a_
 
         while true do
             checkStop()
-            local cp = a_cache_dir .. "/us_chunk_" .. tostring(partIdx) .. ".wav"
+            local cp = a_cache_dir .. "/us_chunk_" .. a_run_id .. "_" .. tostring(partIdx) .. ".wav"
             pcall(function() File(cp).delete() end)
             local raf = RandomAccessFile(cp, "rw")
             raf.write(header, 0, 44)
@@ -911,6 +985,9 @@ local function isolatedWorkerMain(a_path, a_is_video_int, a_dur_text, a_lang, a_
 
     local function prepareGroqChunks(filePath)
         local f = File(filePath)
+        if not f.exists() or f.length() <= 0 then
+            error("Selected audio file could not be read.")
+        end
         if f.length() <= 24 * 1024 * 1024 then return { filePath }, false end
         local ext = getExt(filePath)
         local ok, chunks
@@ -927,12 +1004,18 @@ local function isolatedWorkerMain(a_path, a_is_video_int, a_dur_text, a_lang, a_
         return nil, false
     end
 
-    -- Dynamic free model discovery (Groq)
+    -- Dynamic free model discovery with cache (Groq)
     local function discoverGroqModels(apiKey)
+        local cached = loadModelCache("groq", apiKey)
+        if cached and type(cached.whisper) == "table" and #cached.whisper > 0 then
+            diag.modelDiscovery = "Groq (cached): " .. tostring(#cached.whisper) .. " audio"
+            return cached.whisper, cached.chat or {}
+        end
+
         local whisperModels, chatModels = {}, {}
         local ok, code, txt = pcall(httpReq, "GET", "https://api.groq.com/openai/v1/models", {
             ["Authorization"] = "Bearer " .. apiKey
-        }, nil, 30000)
+        }, nil, 25000)
 
         if ok and code == 200 then
             local pok, parsed = pcall(cjson.decode, txt)
@@ -988,12 +1071,19 @@ local function isolatedWorkerMain(a_path, a_is_video_int, a_dur_text, a_lang, a_
         addUnique(chatModels, "openai/gpt-oss-120b")
         addUnique(chatModels, "llama-3.1-8b-instant")
 
+        saveModelCache("groq", apiKey, { whisper = whisperModels, chat = chatModels })
         diag.modelDiscovery = "Groq: " .. tostring(#whisperModels) .. " audio, " .. tostring(#chatModels) .. " text"
         return whisperModels, chatModels
     end
 
-    -- Dynamic free model discovery (Gemini)
+    -- Dynamic free model discovery with speed-first flash-lite priority + cache (Gemini)
     local function discoverGeminiModels(apiKey)
+        local cached = loadModelCache("gemini", apiKey)
+        if cached and type(cached.models) == "table" and #cached.models > 0 then
+            diag.modelDiscovery = "Gemini (cached): " .. tostring(#cached.models) .. " available"
+            return cached.models
+        end
+
         local cands, seen = {}, {}
         local function addM(id, sc)
             id = id:gsub("^models/", "")
@@ -1004,7 +1094,7 @@ local function isolatedWorkerMain(a_path, a_is_video_int, a_dur_text, a_lang, a_
 
         local ok, code, txt = pcall(httpReq, "GET",
             "https://generativelanguage.googleapis.com/v1beta/models?key=" .. apiKey .. "&pageSize=100",
-            nil, nil, 30000)
+            nil, nil, 25000)
 
         if ok and code == 200 then
             local pok, parsed = pcall(cjson.decode, txt)
@@ -1040,10 +1130,11 @@ local function isolatedWorkerMain(a_path, a_is_video_int, a_dur_text, a_lang, a_
                         and not low:match("^gemini%-2%.0") then
 
                         local ver = tonumber(low:match("^gemini%-(%d+%.?%d*)")) or 0
-                        local sc = ver * 100
-                        if low:find("flash%-lite") then sc = sc + 40
-                        elseif low:find("flash") then sc = sc + 45
-                        elseif low:find("hydrogen") then sc = sc + 35
+                        local sc = ver * 50
+                        -- Speed boost: prioritize fastest free flash-lite models first
+                        if low:find("flash%-lite") then sc = sc + 200
+                        elseif low:find("flash") then sc = sc + 120
+                        elseif low:find("hydrogen") then sc = sc + 100
                         end
                         if low:find("preview", 1, true) or low:find("exp", 1, true) then sc = sc - 20 end
                         addM(name, sc)
@@ -1056,12 +1147,13 @@ local function isolatedWorkerMain(a_path, a_is_video_int, a_dur_text, a_lang, a_
         local ordered = {}
         for _, c in ipairs(cands) do table.insert(ordered, c.id) end
         local fbs = {
-            "gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.6-flash",
-            "gemini-4-hydrogen", "gemini-3.1-flash-lite", "gemini-2.5-flash", "gemini-2.5-flash-lite"
+            "gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-3.6-flash",
+            "gemini-3.1-flash-lite", "gemini-4-hydrogen", "gemini-2.5-flash-lite", "gemini-2.5-flash"
         }
         for _, fb in ipairs(fbs) do
             if not seen[fb] then seen[fb] = true; table.insert(ordered, fb) end
         end
+        saveModelCache("gemini", apiKey, { models = ordered })
         diag.modelDiscovery = "Gemini: " .. tostring(#ordered) .. " available"
         return ordered
     end
@@ -1070,6 +1162,9 @@ local function isolatedWorkerMain(a_path, a_is_video_int, a_dur_text, a_lang, a_
     local function groqUploadOne(filePath, modelId, apiKey, pctStart, pctEnd)
         checkStop()
         local file = File(filePath)
+        if not file.exists() or file.length() <= 0 then
+            error("Audio file not found for upload.")
+        end
         local fileLen = file.length()
         local ext = getExt(filePath)
         local mime = getMime(filePath, false)
@@ -1143,7 +1238,7 @@ local function isolatedWorkerMain(a_path, a_is_video_int, a_dur_text, a_lang, a_
         local whisperModels, chatModels = discoverGroqModels(apiKey)
         local chunks, isTemp = prepareGroqChunks(workPath)
         if not chunks then
-            error("File exceeds 25 MB and could not be split automatically. Please add a Gemini API key in Settings for very large files.")
+            error("File exceeds 25 MB and could not be split automatically. Switch Mode to Auto or Gemini for very large files.")
         end
 
         local allTexts = {}
@@ -1214,16 +1309,19 @@ local function isolatedWorkerMain(a_path, a_is_video_int, a_dur_text, a_lang, a_
             end
         end
         setProgress(95)
-        return script
+        return script, nil
     end
 
-    -- Gemini Files API Direct Binary Upload & Transcribe (NO Base64)
+    -- Gemini Files API Direct Binary Upload & Transcribe (Fast flash-lite + deferred remote delete)
     local function runGemini(workPath, isVid, apiKey)
         diag.engineUsed = "Gemini"
         setProgress(15)
         local freeModels = discoverGeminiModels(apiKey)
 
         local file = File(workPath)
+        if not file.exists() or file.length() <= 0 then
+            error("Media file not found for Gemini upload.")
+        end
         local fileLen = file.length()
         local mime = getMime(workPath, isVid)
 
@@ -1237,7 +1335,7 @@ local function isolatedWorkerMain(a_path, a_is_video_int, a_dur_text, a_lang, a_
         conn.setRequestProperty("X-Goog-Upload-Header-Content-Type", mime)
         conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
         local os1 = conn.getOutputStream()
-        os1.write(String(cjson.encode({ file = { display_name = "us_media_" .. tostring(System.currentTimeMillis()) } })).getBytes("UTF-8"))
+        os1.write(String(cjson.encode({ file = { display_name = "us_media_" .. a_run_id } })).getBytes("UTF-8"))
         os1.flush(); os1.close()
 
         local initCode = conn.getResponseCode()
@@ -1255,6 +1353,8 @@ local function isolatedWorkerMain(a_path, a_is_video_int, a_dur_text, a_lang, a_
         setProgress(20)
 
         checkStop()
+        if not file.exists() then error("Media file was removed before upload.") end
+
         local upConn = URL(uploadUrl).openConnection()
         upConn.setConnectTimeout(60000); upConn.setReadTimeout(300000)
         upConn.setRequestMethod("POST"); upConn.setDoOutput(true); upConn.setUseCaches(false)
@@ -1265,7 +1365,7 @@ local function isolatedWorkerMain(a_path, a_is_video_int, a_dur_text, a_lang, a_
 
         local out = upConn.getOutputStream()
         local fis = FileInputStream(file)
-        local buf = byte[32768]
+        local buf = byte[65536]
         local sent = 0
         local n = fis.read(buf)
         while n ~= -1 do
@@ -1299,11 +1399,12 @@ local function isolatedWorkerMain(a_path, a_is_video_int, a_dur_text, a_lang, a_
 
         local scriptResult = nil
         local okGen, errGen = pcall(function()
+            -- Faster 700ms polling while Gemini activates uploaded file
             if fileName and fileState ~= "ACTIVE" then
-                for _ = 1, 60 do
+                for _ = 1, 120 do
                     checkStop()
-                    Thread.sleep(2000)
-                    local gc, gt = httpReq("GET", "https://generativelanguage.googleapis.com/v1beta/" .. fileName .. "?key=" .. apiKey, nil, nil, 30000)
+                    Thread.sleep(700)
+                    local gc, gt = httpReq("GET", "https://generativelanguage.googleapis.com/v1beta/" .. fileName .. "?key=" .. apiKey, nil, nil, 25000)
                     if gc == 200 then
                         local okS, infoS = pcall(cjson.decode, gt)
                         if okS and infoS then
@@ -1369,17 +1470,24 @@ local function isolatedWorkerMain(a_path, a_is_video_int, a_dur_text, a_lang, a_
             end
         end)
 
-        if fileName and fileName ~= "" then
-            pcall(httpReq, "DELETE", "https://generativelanguage.googleapis.com/v1beta/" .. fileName .. "?key=" .. apiKey, nil, nil, 15000)
+        if not okGen then
+            -- Cleanup remote temp file on error before throwing
+            if fileName and fileName ~= "" then
+                pcall(httpReq, "DELETE", "https://generativelanguage.googleapis.com/v1beta/" .. fileName .. "?key=" .. apiKey, nil, nil, 15000)
+            end
+            error(errGen)
         end
-        if not okGen then error(errGen) end
+
         setProgress(95)
-        return scriptResult
+        -- Return fileName so caller writes result FIRST and deletes remote file afterwards
+        return scriptResult, fileName
     end
 
-    -- Main worker pipeline
+    -- Main worker pipeline (STRICT Mode Control)
     local tempExtracted = nil
+    local remoteGeminiFileToDelete = nil
     local finalScript = nil
+
     local okAll, errAll = pcall(function()
         setProgress(5)
         local workPath = a_path
@@ -1394,23 +1502,30 @@ local function isolatedWorkerMain(a_path, a_is_video_int, a_dur_text, a_lang, a_
                 tempExtracted = extPath
                 workPath = extPath
                 workIsVideo = false
-            elseif not hasGemini then
-                error("Could not extract audio from this video format. Add a Gemini API key in Settings or try an MP4 video.")
+            else
+                if a_mode == "groq" then
+                    error("Could not extract audio from this video for Groq mode. Switch Mode to Auto or Gemini, or try an MP4 video.")
+                elseif not hasGemini then
+                    error("Could not extract audio from this video format. Add a Gemini API key in Settings or try an MP4 video.")
+                end
             end
         end
 
         local workSize = File(workPath).length()
         local engineOrder = {}
-        if workIsVideo then
-            table.insert(engineOrder, "gemini")
-        elseif a_mode == "groq" then
-            if hasGroq then table.insert(engineOrder, "groq") end
-            if hasGemini then table.insert(engineOrder, "gemini") end
+
+        if a_mode == "groq" then
+            if not hasGroq then error("Groq mode is selected, but no Groq API key is saved in Settings.") end
+            table.insert(engineOrder, "groq")
         elseif a_mode == "gemini" then
-            if hasGemini then table.insert(engineOrder, "gemini") end
-            if hasGroq then table.insert(engineOrder, "groq") end
+            if not hasGemini then error("Gemini mode is selected, but no Gemini API key is saved in Settings.") end
+            table.insert(engineOrder, "gemini")
         else
-            if hasGroq and not hasGemini then
+            -- Auto mode
+            if workIsVideo then
+                if not hasGemini then error("Gemini API key is required for this video format.") end
+                table.insert(engineOrder, "gemini")
+            elseif hasGroq and not hasGemini then
                 table.insert(engineOrder, "groq")
             elseif hasGemini and not hasGroq then
                 table.insert(engineOrder, "gemini")
@@ -1426,7 +1541,7 @@ local function isolatedWorkerMain(a_path, a_is_video_int, a_dur_text, a_lang, a_
         local lastErr = ""
         for _, eng in ipairs(engineOrder) do
             checkStop()
-            local okE, resE = pcall(function()
+            local okE, resE, remFile = pcall(function()
                 if eng == "groq" then
                     return runGroq(workPath, a_groq_key)
                 else
@@ -1435,6 +1550,7 @@ local function isolatedWorkerMain(a_path, a_is_video_int, a_dur_text, a_lang, a_
             end)
             if okE and resE and resE ~= "" then
                 finalScript = resE
+                remoteGeminiFileToDelete = remFile
                 break
             else
                 lastErr = tostring(resE)
@@ -1447,16 +1563,33 @@ local function isolatedWorkerMain(a_path, a_is_video_int, a_dur_text, a_lang, a_
         end
     end)
 
+    -- Clean up this run's own extracted audio immediately
     if tempExtracted then pcall(function() File(tempExtracted).delete() end) end
 
-    local resObj = {
-        ok = (okAll and finalScript ~= nil),
-        stopped = (not okAll and tostring(errAll):find("CANCELLED_BY_USER", 1, true) ~= nil),
-        script = finalScript or "",
-        err = okAll and "" or tostring(errAll),
-        diag = diag
-    }
-    writeAtomic(a_res_path, cjson.encode(resObj))
+    -- Write result immediately so UI displays 100% without waiting for remote cleanup
+    if not isSessionStale() or File(a_stop_path).exists() then
+        local resObj = {
+            runId = a_run_id,
+            ok = (okAll and finalScript ~= nil),
+            stopped = (not okAll and tostring(errAll):find("CANCELLED_BY_USER", 1, true) ~= nil),
+            script = finalScript or "",
+            err = okAll and "" or tostring(errAll),
+            diag = diag
+        }
+        writeAtomic(a_res_path, cjson.encode(resObj))
+    end
+
+    -- Deferred remote Gemini file deletion (runs silently after UI already got the script)
+    if remoteGeminiFileToDelete and remoteGeminiFileToDelete ~= "" and a_gemini_key ~= "" then
+        pcall(function()
+            local conn = URL("https://generativelanguage.googleapis.com/v1beta/" .. remoteGeminiFileToDelete .. "?key=" .. a_gemini_key).openConnection()
+            conn.setConnectTimeout(15000)
+            conn.setReadTimeout(15000)
+            conn.setRequestMethod("DELETE")
+            pcall(function() conn.getResponseCode() end)
+            pcall(function() conn.disconnect() end)
+        end)
+    end
 end
 
 -- ================= MEDIA MANAGER DIALOG (FULL SCREEN, BOTTOM LOCKED) =================
@@ -1866,9 +1999,11 @@ local function showApiKeyDialog(provider)
         if isGroq then
             groqApiKey = key
             prefs.edit().putString("groq_api_key", key).apply()
+            pcall(function() File(cacheDir .. "/us_models_groq.json").delete() end)
         else
             geminiApiKey = key
             prefs.edit().putString("gemini_api_key", key).apply()
+            pcall(function() File(cacheDir .. "/us_models_gemini.json").delete() end)
         end
         logDiag("SETTINGS", titleStr .. (key ~= "" and " saved" or " cleared"))
         showToast(titleStr .. " saved")
@@ -2425,13 +2560,13 @@ showSettingsDialog = function()
     sViews.btnBack.onClick = function() dlg.dismiss() end
 end
 
--- ================= START TRANSCRIPTION (ISOLATED BACKGROUND WORKER) =================
+-- ================= START TRANSCRIPTION (UNIQUE SESSION ID + STRICT MODE) =================
 local function startTranscription()
     if isRunning then
-        writeStopFlag()
+        writeStopFlag(activeStopPath)
         updateStatus("Stopping...", "Stopping script generation")
         moveFocusToStatus(nil)
-        logDiag("ACTION", "User requested stop")
+        logDiag("ACTION", "User requested stop (run " .. tostring(activeRunId) .. ")")
         return
     end
 
@@ -2442,17 +2577,37 @@ local function startTranscription()
         return
     end
 
-    if groqApiKey == "" and geminiApiKey == "" then
+    -- Strict key validation before launching worker
+    if selectedMode == "groq" and groqApiKey == "" then
+        local msg = "Groq mode is selected. Please save your Groq API key in Settings."
+        updateStatus(msg, msg)
+        showSettingsDialog()
+        return
+    elseif selectedMode == "gemini" and geminiApiKey == "" then
+        local msg = "Gemini mode is selected. Please save your Gemini API key in Settings."
+        updateStatus(msg, msg)
+        showSettingsDialog()
+        return
+    elseif groqApiKey == "" and geminiApiKey == "" then
         local msg = "Please add your Groq or Gemini API key in Settings first."
         updateStatus(msg, msg)
         showSettingsDialog()
         return
     end
 
-    clearIpcFiles()
-    isRunning = true
+    -- Unique per-run ID & dedicated IPC files (prevents any cross-run interference)
     pollSessionId = pollSessionId + 1
     local mySession = pollSessionId
+    local runId = tostring(System.currentTimeMillis()) .. "_" .. tostring(mySession)
+    local runStopPath = cacheDir .. "/us_stop_" .. runId .. ".flag"
+    local runProgPath = cacheDir .. "/us_prog_" .. runId .. ".txt"
+    local runResPath  = cacheDir .. "/us_res_" .. runId .. ".json"
+
+    activeRunId = runId
+    activeStopPath = runStopPath
+    activeProgPath = runProgPath
+    activeResPath = runResPath
+    isRunning = true
 
     mainViews.genBtn.setText("Stop")
     mainViews.genBtn.setBackgroundColor(0xFFC62828)
@@ -2464,7 +2619,6 @@ local function startTranscription()
     local isVidInt = (mediaCopy.mediaType == "video") and 1 or 0
     local langName = labelOf(LANGUAGES, selectedLang)
 
-    -- Immediately update status, announce in English, and jump accessibility focus up to Status Bar
     local startMsg = "Generating script, please wait... (" .. durText .. ")"
     updateStatus(startMsg, nil)
     mainHandler.postDelayed(Runnable({
@@ -2475,15 +2629,16 @@ local function startTranscription()
         end
     }), 120)
 
-    logDiag("GENERATE", "Started: " .. mediaCopy.mediaType .. " | " .. mediaCopy.name .. " | " .. durText)
+    logDiag("GENERATE", "Run " .. runId .. " started: " .. mediaCopy.mediaType .. " | " .. mediaCopy.name .. " | Mode: " .. selectedMode)
 
     local launched = false
     if type(thread) == "function" then
         local okT, errT = pcall(function()
             thread(
                 isolatedWorkerMain,
+                runId, EPOCH_PATH, SESSION_EPOCH,
                 mediaCopy.path, isVidInt, durText, selectedLang, langName, selectedMode,
-                groqApiKey, geminiApiKey, cacheDir, STOP_FLAG_PATH, PROG_IPC_PATH, RES_IPC_PATH
+                groqApiKey, geminiApiKey, cacheDir, runStopPath, runProgPath, runResPath
             )
         end)
         if okT then
@@ -2498,8 +2653,9 @@ local function startTranscription()
         local okLT = pcall(function()
             import "com.androlua.LuaThread"
             local lt = LuaThread(context, isolatedWorkerMain, {
+                runId, EPOCH_PATH, SESSION_EPOCH,
                 mediaCopy.path, isVidInt, durText, selectedLang, langName, selectedMode,
-                groqApiKey, geminiApiKey, cacheDir, STOP_FLAG_PATH, PROG_IPC_PATH, RES_IPC_PATH
+                groqApiKey, geminiApiKey, cacheDir, runStopPath, runProgPath, runResPath
             })
             lt.start()
         end)
@@ -2514,24 +2670,26 @@ local function startTranscription()
         Thread(Runnable({
             run = function()
                 isolatedWorkerMain(
+                    runId, EPOCH_PATH, SESSION_EPOCH,
                     mediaCopy.path, isVidInt, durText, selectedLang, langName, selectedMode,
-                    groqApiKey, geminiApiKey, cacheDir, STOP_FLAG_PATH, PROG_IPC_PATH, RES_IPC_PATH
+                    groqApiKey, geminiApiKey, cacheDir, runStopPath, runProgPath, runResPath
                 )
             end
         })).start()
     end
 
-    -- Lightweight UI poller (smooth 5% - 100% updates + clean English progress speech)
+    -- Lightweight UI poller dedicated strictly to THIS run's IPC files
     local lastShownPct = 0
     local idleTicks = 0
     local pollFn
     pollFn = function()
         if (not isRunning) or (mySession ~= pollSessionId) then return end
 
-        if File(RES_IPC_PATH).exists() then
-            local raw = readTextFile(RES_IPC_PATH)
-            clearIpcFiles()
+        if File(runResPath).exists() then
+            local raw = readTextFile(runResPath)
+            cleanupRunIpc(runStopPath, runProgPath, runResPath)
             isRunning = false
+            activeRunId = nil
             mainViews.genBtn.setText("Generate Script")
             mainViews.genBtn.setBackgroundColor(0xFF2E7D32)
             mainViews.browseBtn.setEnabled(true)
@@ -2548,7 +2706,7 @@ local function startTranscription()
 
                 if res.stopped then
                     updateStatus("Stopped by user.", "Script generation stopped.")
-                    logDiag("GENERATE", "Stopped by user")
+                    logDiag("GENERATE", "Run " .. runId .. " stopped by user")
                 elseif res.ok and res.script and res.script ~= "" then
                     mainViews.scriptEdit.setText(res.script)
                     local charCount = countChars(res.script)
@@ -2557,7 +2715,7 @@ local function startTranscription()
                         "100% - Script generated successfully (" .. durText .. ")",
                         "100 percent. Script generated successfully."
                     )
-                    logDiag("GENERATE", "Success (" .. tostring(charCount) .. " chars) via " .. diagState.lastEngineUsed)
+                    logDiag("GENERATE", "Run " .. runId .. " success (" .. tostring(charCount) .. " chars) via " .. diagState.lastEngineUsed)
                 else
                     local eMsg = tostring(res.err or "Unknown error")
                     recordError("Worker", eMsg)
@@ -2570,7 +2728,7 @@ local function startTranscription()
             return
         end
 
-        local pTxt = readTextFile(PROG_IPC_PATH)
+        local pTxt = readTextFile(runProgPath)
         if pTxt and pTxt ~= "" then
             local pNum, pMsg = pTxt:match("^(%d+)|(.+)$")
             local n = tonumber(pNum)
@@ -2597,7 +2755,6 @@ local function startTranscription()
         mainHandler.postDelayed(Runnable({ run = pollFn }), 500)
     end
 
-    -- Delay first progress poll briefly so "Generating script, please wait..." speaks cleanly first
     mainHandler.postDelayed(Runnable({ run = pollFn }), 950)
 end
 
@@ -2624,7 +2781,7 @@ local function showMain()
             backgroundColor = "#1565C0"
         },
 
-        -- Focusable Status Bar (receives auto focus when Generate Script starts)
+        -- Focusable Status Bar
         {
             TextView,
             id = "statusText",
@@ -2665,7 +2822,7 @@ local function showMain()
             }
         },
 
-        -- Center Dedicated Bar: Character Count + Copy Button (clearly separated from bottom bar)
+        -- Center Dedicated Bar: Character Count + Copy Button
         {
             LinearLayout,
             orientation = "horizontal",
@@ -2706,7 +2863,7 @@ local function showMain()
             }
         },
 
-        -- Large Clear Separation Gap between Middle Area and Bottom 4-Button Bar
+        -- Clear Separation Gap between Middle Area and Bottom 4-Button Bar
         {
             View,
             id = "bottomSpacer",
@@ -2790,7 +2947,6 @@ local function showMain()
 
     local rootView = loadlayout(mainLayout, mainViews)
 
-    -- Hide blank separation gap from screen reader swipe focus
     pcall(function()
         mainViews.bottomSpacer.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO)
     end)
@@ -2829,21 +2985,29 @@ local function showMain()
 
     mainViews.closeBtn.onClick = function()
         local wasRunning = isRunning
+        local stopToWrite = activeStopPath
         stopPreview()
         pollSessionId = pollSessionId + 1
         isRunning = false
+        activeRunId = nil
         selectedMedia = nil
         pcall(function() mainViews.scriptEdit.setText("") end)
         pcall(function() mainViews.charCountText.setText("Characters: 0") end)
         diagEvents = {}
 
+        -- Advance epoch so any in-flight thread immediately cancels itself safely
+        pcall(function()
+            local f = io.open(EPOCH_PATH, "w")
+            if f then f:write("CLOSED_" .. tostring(System.currentTimeMillis())); f:close() end
+        end)
+
         if wasRunning then
-            writeStopFlag()
+            writeStopFlag(stopToWrite)
             mainHandler.postDelayed(Runnable({
-                run = function() cleanupTempCache(true) end
-            }), 1500)
+                run = function() cleanupTempCache(true, 0) end
+            }), 1800)
         else
-            cleanupTempCache(true)
+            cleanupTempCache(true, 0)
         end
 
         dlg.dismiss()
