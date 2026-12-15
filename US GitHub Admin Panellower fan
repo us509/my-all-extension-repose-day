@@ -1,1 +1,1174 @@
+-- US GitHub Admin Panel | Jieshuo Lua 5.3+ | v2.3
+-- Created by: Mohammad Usman
+
+require "import"
+import "android.app.*"
+import "android.content.*"
+import "android.graphics.*"
+import "android.graphics.drawable.*"
+import "android.net.*"
+import "android.os.*"
+import "android.provider.*"
+import "android.util.*"
+import "android.view.*"
+import "android.view.accessibility.*"
+import "android.widget.*"
+import "java.io.*"
+import "java.net.*"
+import "java.lang.Byte"
+import "java.lang.Runnable"
+import "java.lang.String"
+import "java.lang.StringBuilder"
+import "java.lang.System"
+import "java.lang.reflect.Array"
+import "java.nio.charset.StandardCharsets"
+import "org.json.*"
+
+local unpack = table.unpack or unpack
+local ctx = service or activity
+if not ctx then return end
+
+local isSvc = true
+pcall(function() if luajava.instanceof(ctx, Activity) then isSvc = false end end)
+
+local themeId = (Build.VERSION.SDK_INT >= 21)
+  and android.R.style.Theme_Material_NoActionBar
+  or android.R.style.Theme_DeviceDefault_NoActionBar
+
+local ui = ContextThemeWrapper(ctx, themeId)
+local prefs = ctx.getSharedPreferences("us_github_admin_lua_prefs", Context.MODE_PRIVATE)
+local den = ctx.getResources().getDisplayMetrics().density
+
+local API = "https://api.github.com"
+local SIGNUP = "https://github.com/signup"
+local TOK_URL = "https://github.com/settings/tokens/new?description=US_GitHub_Admin_Panel&scopes=repo,delete_repo"
+local MONTHS = {"Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"}
+
+local closed, dlg, tvSt = false, nil, nil
+local stkV, stkT, stkF = {}, {}, {}
+
+local function dp(v) return math.floor(v * den + 0.5) end
+local function trim(s) if not s then return "" end; return (tostring(s):gsub("^%s+", ""):gsub("%s+$", "")) end
+local function getTok() return trim(prefs.getString("gh_token", "")) end
+local function getUsr() return trim(prefs.getString("gh_username", "")) end
+
+local root = FrameLayout(ui)
+root.setBackgroundColor(Color.parseColor("#0F172A"))
+root.setLayoutParams(ViewGroup.LayoutParams(-1, -1))
+if Build.VERSION.SDK_INT >= 20 then
+  pcall(function()
+    root.setOnApplyWindowInsetsListener(View.OnApplyWindowInsetsListener{
+      onApplyWindowInsets = function(v, ins)
+        v.setPadding(ins.getSystemWindowInsetLeft(), ins.getSystemWindowInsetTop(),
+          ins.getSystemWindowInsetRight(), ins.getSystemWindowInsetBottom())
+        return ins
+      end
+    })
+  end)
+end
+
+-- Native accessibility announcement + Toast (no custom TTS, uses Jieshuo default reader)
+local function announce(m, longToast)
+  if not m or tostring(m) == "" then return end
+  local txt = tostring(m)
+  pcall(function()
+    Toast.makeText(ctx, txt, longToast and Toast.LENGTH_LONG or Toast.LENGTH_SHORT).show()
+  end)
+  pcall(function()
+    if root and not closed then
+      root.announceForAccessibility(txt)
+    end
+  end)
+end
+
+local function toast(m) announce(m, false) end
+local function toastL(m) announce(m, true) end
+
+local function fmtSz(b)
+  b = tonumber(b) or 0
+  if b < 1024 then return math.floor(b) .. " B" end
+  if b < 1048576 then return string.format("%.1f KB", b / 1024) end
+  return string.format("%.2f MB", b / 1048576)
+end
+
+local function fmtDate(iso)
+  if not iso or iso == "" then return "Unknown date" end
+  local y, m, d = string.match(tostring(iso), "(%d%d%d%d)%-(%d%d)%-(%d%d)")
+  if y and m and d then
+    local mn = MONTHS[tonumber(m)] or m
+    return tostring(tonumber(d)) .. " " .. mn .. " " .. y
+  end
+  return tostring(iso):sub(1, 10)
+end
+
+local function encPath(p)
+  if not p or p == "" then return "" end
+  local t = {}
+  for s in string.gmatch(p, "[^/]+") do
+    local ok, e = pcall(function() return URLEncoder.encode(s, "UTF-8"):gsub("%+", "%%20") end)
+    t[#t + 1] = ok and e or s
+  end
+  return table.concat(t, "/")
+end
+
+local function onClick(v, fn)
+  v.setOnClickListener(View.OnClickListener{
+    onClick = function(w)
+      local ok, err = pcall(fn, w)
+      if not ok then toast("Error: " .. tostring(err)) end
+    end
+  })
+end
+
+local function closeExt(m)
+  if m and m ~= "" then toast(m) end
+  closed = true
+  if dlg then pcall(function() if dlg.isShowing() then dlg.dismiss() end end) end
+end
+
+local function openUrl(u, closeFirst)
+  if closeFirst and isSvc then closeExt(nil) end
+  local ok, err = pcall(function()
+    local i = Intent(Intent.ACTION_VIEW, Uri.parse(u))
+    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    ctx.startActivity(i)
+  end)
+  if not ok then toast("Could not open browser: " .. tostring(err)) end
+end
+
+local function copyTxt(lbl, txt, m)
+  local ok, err = pcall(function()
+    local cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE)
+    if cm then cm.setPrimaryClip(ClipData.newPlainText(lbl, txt)); if m then toast(m) end end
+  end)
+  if not ok then toast("Copy failed: " .. tostring(err)) end
+end
+
+local function setSt(txt, col)
+  if tvSt then
+    pcall(function() tvSt.setText("Status: " .. tostring(txt)); tvSt.setTextColor(Color.parseColor(col)) end)
+  end
+end
+
+local function bg(hex, st)
+  local g = GradientDrawable()
+  g.setColor(Color.parseColor(hex)); g.setCornerRadius(dp(10))
+  if st then g.setStroke(dp(1), Color.parseColor(st)) end
+  return g
+end
+
+local function mkBtn(t, hex, bot)
+  local b = Button(ui)
+  b.setText(t); b.setAllCaps(false); b.setTextColor(Color.WHITE)
+  b.setTypeface(Typeface.DEFAULT_BOLD); b.setBackground(bg(hex, nil))
+  if bot then
+    b.setTextSize(13); b.setPadding(dp(4), dp(12), dp(4), dp(12))
+    local lp = LinearLayout.LayoutParams(0, -2, 1.0)
+    lp.setMargins(dp(4), 0, dp(4), 0); b.setLayoutParams(lp)
+  else
+    b.setTextSize(14); b.setPadding(dp(14), dp(12), dp(14), dp(12))
+    local lp = LinearLayout.LayoutParams(-1, -2)
+    lp.setMargins(0, dp(5), 0, dp(5)); b.setLayoutParams(lp)
+  end
+  return b
+end
+
+local function mkRow(t, hex, st)
+  local b = mkBtn(t, hex or "#1E293B", false)
+  b.setGravity(Gravity.START + Gravity.CENTER_VERTICAL)
+  b.setTypeface(Typeface.DEFAULT); b.setBackground(bg(hex or "#1E293B", st or "#334155"))
+  return b
+end
+
+local function mkInput(h, multi)
+  local e = EditText(ui)
+  e.setHint(h); e.setHintTextColor(Color.parseColor("#64748B"))
+  e.setTextColor(Color.WHITE); e.setPadding(dp(14), dp(12), dp(14), dp(12))
+  e.setBackground(bg("#1E293B", "#334155"))
+  if multi then
+    e.setMinLines(8); e.setGravity(Gravity.TOP + Gravity.START)
+    e.setTypeface(Typeface.MONOSPACE); e.setTextSize(13)
+  else
+    e.setSingleLine(true)
+  end
+  local lp = LinearLayout.LayoutParams(-1, -2)
+  lp.setMargins(0, dp(6), 0, dp(10)); e.setLayoutParams(lp)
+  return e
+end
+
+local function mkPage()
+  local p = LinearLayout(ui)
+  p.setOrientation(LinearLayout.VERTICAL)
+  p.setBackgroundColor(Color.parseColor("#0F172A"))
+  p.setLayoutParams(ViewGroup.LayoutParams(-1, -1))
+  return p
+end
+
+local function mkHdr(title, sub, sCol, usr)
+  local h = LinearLayout(ui)
+  h.setOrientation(LinearLayout.VERTICAL); h.setGravity(Gravity.CENTER_HORIZONTAL)
+  h.setBackgroundColor(Color.parseColor("#1E293B"))
+  h.setPadding(dp(16), dp(14), dp(16), dp(12))
+  local tvT = TextView(ui)
+  tvT.setText(title); tvT.setTextColor(Color.parseColor("#38BDF8"))
+  tvT.setTextSize(19); tvT.setTypeface(Typeface.DEFAULT_BOLD); tvT.setGravity(Gravity.CENTER)
+  tvT.setFocusable(true); tvT.setFocusableInTouchMode(true)
+  h.addView(tvT)
+  local tvS = nil
+  if sub and sub ~= "" then
+    tvS = TextView(ui); tvS.setText(sub); tvS.setTextColor(Color.parseColor(sCol or "#CBD5E1"))
+    tvS.setTextSize(14); tvS.setTypeface(Typeface.DEFAULT_BOLD); tvS.setGravity(Gravity.CENTER)
+    tvS.setPadding(0, dp(4), 0, dp(2)); h.addView(tvS)
+  end
+  if usr and usr ~= "" then
+    local tvU = TextView(ui); tvU.setText(usr); tvU.setTextColor(Color.parseColor("#CBD5E1"))
+    tvU.setTextSize(13); tvU.setGravity(Gravity.CENTER); h.addView(tvU)
+  end
+  return h, tvT, tvS
+end
+
+local function mkBody()
+  local sv = ScrollView(ui); sv.setFillViewport(true)
+  local b = LinearLayout(ui); b.setOrientation(LinearLayout.VERTICAL)
+  b.setPadding(dp(16), dp(12), dp(16), dp(12)); sv.addView(b)
+  return sv, b
+end
+
+local function mkBar(p)
+  local d = View(ui); d.setBackgroundColor(Color.parseColor("#334155"))
+  p.addView(d, LinearLayout.LayoutParams(-1, dp(1)))
+  local bar = LinearLayout(ui); bar.setOrientation(LinearLayout.HORIZONTAL)
+  bar.setBackgroundColor(Color.parseColor("#0B1120"))
+  bar.setPadding(dp(6), dp(10), dp(6), dp(18))
+  p.addView(bar, LinearLayout.LayoutParams(-1, -2))
+  return bar
+end
+
+-- Smart Focus + Delayed Announcement so Jieshuo never cuts off confirmations
+local function focusAndAnnounce(foc, msg)
+  if foc then
+    pcall(function()
+      foc.postDelayed(Runnable{
+        run = function()
+          if closed then return end
+          pcall(function()
+            foc.requestFocus()
+            foc.sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_FOCUSED)
+            if Build.VERSION.SDK_INT >= 21 then
+              foc.performAccessibilityAction(AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS, nil)
+            end
+          end)
+        end
+      }, 100)
+    end)
+  end
+  if msg and msg ~= "" then
+    pcall(function()
+      root.postDelayed(Runnable{
+        run = function()
+          if not closed then announce(msg, false) end
+        end
+      }, 420)
+    end)
+  end
+end
+
+local function showNow(v, foc, msg) root.removeAllViews(); root.addView(v); focusAndAnnounce(foc, msg) end
+local function setRoot(v, f, title, msg) stkV, stkT, stkF = {v}, {title}, {f}; showNow(v, f, msg or (title .. " opened")) end
+local function pushScr(v, f, title, msg) local n = #stkV + 1; stkV[n], stkT[n], stkF[n] = v, title, f; showNow(v, f, msg or (title .. " opened")) end
+local function repScr(v, f, title, msg)
+  local n = #stkV
+  if n > 1 then stkV[n], stkT[n], stkF[n] = v, title, f; showNow(v, f, msg or (title .. " updated"))
+  else pushScr(v, f, title, msg) end
+end
+local function popSilent(count)
+  for _ = 1, count do
+    if #stkV > 1 then table.remove(stkV); table.remove(stkT); table.remove(stkF) end
+  end
+end
+local function goBack(customMsg)
+  if #stkV > 1 then
+    table.remove(stkV); table.remove(stkT); table.remove(stkF)
+    local n = #stkV
+    showNow(stkV[n], stkF[n], customMsg or ("Back to " .. stkT[n]))
+    return true
+  end
+  return false
+end
+local function toRoot(m)
+  while #stkV > 1 do table.remove(stkV); table.remove(stkT); table.remove(stkF) end
+  if #stkV >= 1 then showNow(stkV[1], stkF[1], m or ("Back to " .. stkT[1])) end
+end
+
+local function addGoBackBar(p)
+  local bar = mkBar(p)
+  local bBack = mkBtn("Go Back", "#475569", true)
+  onClick(bBack, function() goBack() end)
+  bar.addView(bBack)
+  return bar
+end
+
+local function runAsync(fn, args, cb)
+  local scb = function(...)
+    if closed then return end
+    local ok, err = pcall(cb, ...)
+    if not ok then toast("Error: " .. tostring(err)) end
+  end
+  if type(task) == "function" then
+    local a = {}
+    for i = 1, #args do a[i] = args[i] end
+    a[#a + 1] = scb
+    task(fn, unpack(a))
+  else
+    pcall(function() StrictMode.setThreadPolicy(StrictMode.ThreadPolicy.Builder().permitAll().build()) end)
+    local r = { pcall(fn, unpack(args)) }
+    if r[1] then table.remove(r, 1); scb(unpack(r)) else scb(-1, tostring(r[2])) end
+  end
+end
+
+local function ghReq(m, u, body, tok, cb)
+  local w = function(me, ur, bd, tk)
+    require "import"
+    import "java.io.*"; import "java.net.*"; import "java.lang.String"
+    import "java.lang.StringBuilder"; import "java.nio.charset.StandardCharsets"
+    local ok, sc, rs = pcall(function()
+      local c = URL(ur).openConnection()
+      if not pcall(function() c.setRequestMethod(me) end) then
+        if me == "PATCH" then c.setRequestMethod("POST"); c.setRequestProperty("X-HTTP-Method-Override", "PATCH")
+        else error("Unsupported HTTP method") end
+      end
+      c.setConnectTimeout(20000); c.setReadTimeout(30000)
+      c.setRequestProperty("Authorization", "token " .. tk)
+      c.setRequestProperty("Accept", "application/vnd.github.v3+json")
+      c.setRequestProperty("User-Agent", "USGitHubLua")
+      c.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+      if bd ~= "" and (me == "POST" or me == "PUT" or me == "PATCH" or me == "DELETE") then
+        c.setDoOutput(true)
+        local os = c.getOutputStream()
+        os.write(String(bd).getBytes(StandardCharsets.UTF_8)); os.flush(); os.close()
+      end
+      local code = c.getResponseCode()
+      local is = nil
+      if code >= 200 and code < 400 then is = c.getInputStream() else is = c.getErrorStream() end
+      local sb = StringBuilder()
+      if is ~= nil then
+        local br = BufferedReader(InputStreamReader(is, StandardCharsets.UTF_8))
+        while true do local ln = br.readLine(); if ln == nil then break end; sb.append(ln) end
+        br.close()
+      end
+      c.disconnect(); return code, sb.toString()
+    end)
+    if ok then return sc, rs else return -1, tostring(sc) end
+  end
+  runAsync(w, {m, u, body or "", tok or ""}, cb)
+end
+
+local function ghDl(u, acc, tok, tmp, cb)
+  local w = function(startUrl, ac, tk, op)
+    require "import"
+    import "java.io.*"; import "java.net.*"; import "java.lang.Byte"; import "java.lang.reflect.Array"
+    local ok, sc, ms = pcall(function()
+      local outFile = File(op)
+      if outFile.getParentFile() then outFile.getParentFile().mkdirs() end
+      local curUrl = startUrl
+      local conn = nil
+      local code = -1
+      for hop = 1, 6 do
+        conn = URL(curUrl).openConnection()
+        conn.setInstanceFollowRedirects(false)
+        conn.setConnectTimeout(25000); conn.setReadTimeout(90000)
+        conn.setRequestProperty("User-Agent", "USGitHubLua")
+        if curUrl:find("^https://api%.github%.com/") then
+          conn.setRequestProperty("Authorization", "token " .. tk)
+          conn.setRequestProperty("Accept", ac)
+        else
+          conn.setRequestProperty("Accept", "*/*")
+        end
+        code = conn.getResponseCode()
+        if code == 301 or code == 302 or code == 303 or code == 307 or code == 308 then
+          local loc = conn.getHeaderField("Location")
+          conn.disconnect(); conn = nil
+          if not loc or loc == "" then return code, "Empty redirect location" end
+          if loc:sub(1, 1) == "/" then
+            local base = URL(curUrl)
+            loc = base.getProtocol() .. "://" .. base.getHost() .. loc
+          end
+          curUrl = loc
+        else
+          break
+        end
+      end
+      if not conn then return -1, "Connection failed" end
+      if code < 200 or code >= 300 then
+        conn.disconnect()
+        return code, "HTTP " .. tostring(code)
+      end
+      local is = conn.getInputStream()
+      local fo = FileOutputStream(outFile)
+      local buf = Array.newInstance(Byte.TYPE, 8192)
+      while true do
+        local n = is.read(buf)
+        if n == -1 then break end
+        fo.write(buf, 0, n)
+      end
+      fo.flush(); fo.close(); is.close(); conn.disconnect()
+      return 200, "OK"
+    end)
+    if ok then return sc, ms else return -1, tostring(sc) end
+  end
+  runAsync(w, {u, acc, tok, tmp}, cb)
+end
+
+local function ghUp(fp, fn, own, rp, en, tok, cb)
+  local w = function(p, nm, ow, r, e, tk)
+    require "import"
+    import "java.io.*"; import "java.net.*"; import "java.lang.Byte"; import "java.lang.String"
+    import "java.lang.StringBuilder"; import "java.lang.reflect.Array"
+    import "java.nio.charset.StandardCharsets"; import "android.util.Base64"; import "org.json.JSONObject"
+    local ok, sc = pcall(function()
+      local u = "https://api.github.com/repos/" .. ow .. "/" .. r .. "/contents/" .. e
+      local fi, bo = FileInputStream(File(p)), ByteArrayOutputStream()
+      local buf = Array.newInstance(Byte.TYPE, 8192)
+      while true do local n = fi.read(buf); if n == -1 then break end; bo.write(buf, 0, n) end
+      fi.close()
+      local b64 = Base64.encodeToString(bo.toByteArray(), Base64.NO_WRAP)
+      local sha = ""
+      pcall(function()
+        local gc = URL(u).openConnection(); gc.setRequestMethod("GET")
+        gc.setConnectTimeout(15000); gc.setReadTimeout(20000)
+        gc.setRequestProperty("Authorization", "token " .. tk)
+        gc.setRequestProperty("Accept", "application/vnd.github.v3+json")
+        gc.setRequestProperty("User-Agent", "USGitHubLua")
+        if gc.getResponseCode() == 200 then
+          local br = BufferedReader(InputStreamReader(gc.getInputStream(), StandardCharsets.UTF_8))
+          local sb = StringBuilder()
+          while true do local l = br.readLine(); if l == nil then break end; sb.append(l) end
+          br.close(); sha = JSONObject(sb.toString()).optString("sha", "")
+        end
+        gc.disconnect()
+      end)
+      local j = JSONObject(); j.put("message", "Upload " .. nm); j.put("content", b64)
+      if sha ~= "" then j.put("sha", sha) end
+      local pc = URL(u).openConnection(); pc.setRequestMethod("PUT")
+      pc.setConnectTimeout(20000); pc.setReadTimeout(60000)
+      pc.setRequestProperty("Authorization", "token " .. tk)
+      pc.setRequestProperty("Accept", "application/vnd.github.v3+json")
+      pc.setRequestProperty("User-Agent", "USGitHubLua")
+      pc.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+      pc.setDoOutput(true)
+      local os = pc.getOutputStream()
+      os.write(String(j.toString()).getBytes(StandardCharsets.UTF_8)); os.flush(); os.close()
+      local code = pc.getResponseCode(); pc.disconnect(); return code
+    end)
+    if ok then return sc else return -1 end
+  end
+  runAsync(w, {fp, fn, own, rp, en, tok}, cb)
+end
+
+local function saveDl(tmp, name, mime)
+  local tf = File(tmp)
+  if not tf.exists() then return false, "Temporary file missing" end
+
+  local function copyStream(outStream)
+    local fi = FileInputStream(tf)
+    local buf = Array.newInstance(Byte.TYPE, 8192)
+    while true do
+      local n = fi.read(buf)
+      if n == -1 then break end
+      outStream.write(buf, 0, n)
+    end
+    outStream.flush(); outStream.close(); fi.close()
+  end
+
+  local okDirect, errDirect = pcall(function()
+    local dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+    if not dir.exists() then dir.mkdirs() end
+    copyStream(FileOutputStream(File(dir, name)))
+  end)
+  if okDirect then
+    pcall(function() tf.delete() end)
+    return true, "Downloads/" .. name
+  end
+
+  local okMs, errMs = pcall(function()
+    if Build.VERSION.SDK_INT < 29 then error(tostring(errDirect)) end
+    local msDl = luajava.bindClass("android.provider.MediaStore$Downloads")
+    local cv = ContentValues()
+    cv.put("_display_name", name)
+    cv.put("mime_type", mime or "application/octet-stream")
+    cv.put("relative_path", Environment.DIRECTORY_DOWNLOADS)
+    local uri = ctx.getContentResolver().insert(msDl.EXTERNAL_CONTENT_URI, cv)
+    if not uri then error("MediaStore insert failed") end
+    local outS = ctx.getContentResolver().openOutputStream(uri)
+    if not outS then error("OutputStream unavailable") end
+    copyStream(outS)
+  end)
+  pcall(function() tf.delete() end)
+  if okMs then return true, "Downloads/" .. name end
+  return false, tostring(errMs or errDirect)
+end
+
+local renderRoot, openConfirm, openLink, openCreateRepo, openRepos, openRepoOpts, openFiles, openFileOpts, startUpload, openFolder
+
+openConfirm = function(title, msg, okLbl, okCol, fn)
+  local p = mkPage(); local h, t = mkHdr(title); p.addView(h)
+  local sv, b = mkBody()
+  local tv = TextView(ui); tv.setText(msg); tv.setTextColor(Color.parseColor("#E2E8F0"))
+  tv.setTextSize(15); tv.setPadding(0, dp(10), 0, dp(18)); b.addView(tv)
+  p.addView(sv, LinearLayout.LayoutParams(-1, 0, 1.0))
+  local bar = mkBar(p)
+  local bOk = mkBtn(okLbl, okCol, true); onClick(bOk, fn)
+  local bNo = mkBtn("Go Back", "#475569", true); onClick(bNo, function() goBack() end)
+  bar.addView(bOk); bar.addView(bNo)
+  pushScr(p, t, title, title .. " confirmation opened")
+end
+
+openLink = function(title, url, copiedMsg)
+  local p = mkPage(); local h, t = mkHdr(title); p.addView(h)
+  local sv, b = mkBody()
+  local e = mkInput("", false); e.setText(url); e.setTextIsSelectable(true); e.setKeyListener(nil); b.addView(e)
+  p.addView(sv, LinearLayout.LayoutParams(-1, 0, 1.0))
+  local bar = mkBar(p)
+  local bc = mkBtn("Copy Link", "#0284C7", true)
+  onClick(bc, function() copyTxt(title, url, copiedMsg or "Link copied successfully") end)
+  local bx = mkBtn("Go Back", "#475569", true); onClick(bx, function() goBack() end)
+  bar.addView(bc); bar.addView(bx)
+  pushScr(p, t, title, title .. " opened")
+end
+
+local function mkLoginScr()
+  local p = mkPage()
+  local h, t, s = mkHdr("US GitHub Admin Panel", "Status: Not Connected", "#FACC15", "User: Not Logged In")
+  tvSt = s; p.addView(h)
+  local sv, b = mkBody(); b.setGravity(Gravity.CENTER_VERTICAL)
+  local et = mkInput("Paste GitHub Token", false); b.addView(et)
+
+  local bIn = mkBtn("Save & Login", "#059669", false)
+  onClick(bIn, function()
+    local tk = trim(et.getText().toString())
+    if tk == "" then toast("Please paste your GitHub token first"); return end
+    setSt("Verifying...", "#FACC15"); toast("Verifying GitHub token, please wait")
+    ghReq("GET", API .. "/user", "", tk, function(c, r)
+      if c >= 200 and c < 300 then
+        local ok, lg = pcall(function() return JSONObject(r).optString("login", "") end)
+        if ok and lg ~= "" then
+          local ed = prefs.edit(); ed.putString("gh_token", tk); ed.putString("gh_username", lg); ed.apply()
+          renderRoot("Login saved successfully as " .. lg); return
+        end
+      end
+      setSt("Invalid Token", "#F87171"); toast("Invalid GitHub token. Please check and try again.")
+    end)
+  end)
+  b.addView(bIn)
+
+  local bAcc = mkBtn("Create Account", "#2563EB", false)
+  onClick(bAcc, function() toast("Opening GitHub Create Account page"); openUrl(SIGNUP, true) end); b.addView(bAcc)
+  local bTk = mkBtn("Create Token", "#0284C7", false)
+  onClick(bTk, function() toastL("Opening GitHub Token page. Tap Generate token at bottom, then reopen extension."); openUrl(TOK_URL, true) end); b.addView(bTk)
+
+  p.addView(sv, LinearLayout.LayoutParams(-1, 0, 1.0))
+  local bar = mkBar(p)
+  local bEx = mkBtn("Go Back", "#475569", true)
+  onClick(bEx, function() closeExt("US GitHub Admin Panel closed") end)
+  bar.addView(bEx)
+  return p, t
+end
+
+local function mkMainScr()
+  local p = mkPage()
+  local u = getUsr(); if u == "" then u = "GitHub User" end
+  local h, t, s = mkHdr("US GitHub Admin Panel", "Status: Connected", "#4ADE80", "User: " .. u)
+  tvSt = s; p.addView(h)
+  p.addView(View(ui), LinearLayout.LayoutParams(-1, 0, 1.0))
+
+  local d = View(ui); d.setBackgroundColor(Color.parseColor("#334155"))
+  p.addView(d, LinearLayout.LayoutParams(-1, dp(1)))
+  local navBox = LinearLayout(ui); navBox.setOrientation(LinearLayout.VERTICAL)
+  navBox.setBackgroundColor(Color.parseColor("#0B1120"))
+  navBox.setPadding(dp(4), dp(8), dp(4), dp(18))
+
+  local row1 = LinearLayout(ui); row1.setOrientation(LinearLayout.HORIZONTAL)
+  row1.setPadding(0, 0, 0, dp(6))
+  local b1 = mkBtn("Create Repo", "#0284C7", true)
+  local b2 = mkBtn("View Repos", "#059669", true)
+  local b3 = mkBtn("Upload", "#7C3AED", true)
+  local b4 = mkBtn("Logout", "#DC2626", true)
+  onClick(b1, function() openCreateRepo() end)
+  onClick(b2, function() openRepos(false, false, nil) end)
+  onClick(b3, function() openRepos(true, false, nil) end)
+  onClick(b4, function()
+    openConfirm("Logout", "Are you sure you want to log out from GitHub?", "Confirm Logout", "#DC2626", function()
+      local ed = prefs.edit(); ed.remove("gh_token"); ed.remove("gh_username"); ed.apply()
+      renderRoot("Logged out successfully")
+    end)
+  end)
+  row1.addView(b1); row1.addView(b2); row1.addView(b3); row1.addView(b4)
+
+  local row2 = LinearLayout(ui); row2.setOrientation(LinearLayout.HORIZONTAL)
+  local bBack = mkBtn("Go Back", "#475569", true)
+  onClick(bBack, function() closeExt("US GitHub Admin Panel closed") end)
+  row2.addView(bBack)
+
+  navBox.addView(row1); navBox.addView(row2)
+  p.addView(navBox, LinearLayout.LayoutParams(-1, -2))
+  return p, t
+end
+
+renderRoot = function(customMsg)
+  if getTok() == "" then
+    local v, t = mkLoginScr(); setRoot(v, t, "GitHub Login", customMsg or "GitHub Login opened")
+  else
+    local v, t = mkMainScr(); setRoot(v, t, "US GitHub Admin Panel", customMsg or "US GitHub Admin Panel opened")
+  end
+end
+
+openCreateRepo = function()
+  local p = mkPage(); local h, t = mkHdr("Create Repository"); p.addView(h)
+  local sv, b = mkBody()
+  local et = mkInput("Repository Name", false); b.addView(et)
+  local priv = false
+  local bVis = mkBtn("Visibility: Public (Tap to change)", "#334155", false)
+  onClick(bVis, function()
+    priv = not priv; local s = priv and "Private" or "Public"
+    bVis.setText("Visibility: " .. s .. " (Tap to change)"); toast("Visibility set to " .. s)
+  end)
+  b.addView(bVis)
+  p.addView(sv, LinearLayout.LayoutParams(-1, 0, 1.0))
+
+  local bar = mkBar(p)
+  local bOk = mkBtn("Create Repo", "#0284C7", true)
+  onClick(bOk, function()
+    local nm = trim(et.getText().toString())
+    if nm == "" then toast("Please enter a repository name"); return end
+    setSt("Creating " .. nm .. "...", "#FACC15")
+    toast("Creating repository " .. nm .. ", please wait")
+    local j = JSONObject(); j.put("name", nm); j.put("private", priv); j.put("auto_init", true)
+    ghReq("POST", API .. "/user/repos", j.toString(), getTok(), function(c)
+      if c >= 200 and c < 300 then
+        setSt("Created: " .. nm, "#4ADE80")
+        goBack("Repository " .. nm .. " created successfully")
+      else
+        setSt("Create Repo Failed", "#F87171")
+        toast("Could not create repository. Error HTTP " .. tostring(c))
+      end
+    end)
+  end)
+  local bNo = mkBtn("Go Back", "#475569", true); onClick(bNo, function() goBack() end)
+  bar.addView(bOk); bar.addView(bNo)
+  pushScr(p, t, "Create Repository", "Create Repository opened")
+end
+
+local function repoOwner(r)
+  local o = r.optJSONObject("owner")
+  local l = o and trim(o.optString("login", "")) or ""
+  return (l ~= "") and l or getUsr()
+end
+
+openRepos = function(forUp, replaceTop, doneMsg)
+  if not replaceTop then
+    setSt("Loading repos...", "#FACC15")
+    toast("Loading repositories, please wait")
+  end
+  ghReq("GET", API .. "/user/repos?per_page=100&sort=updated&affiliation=owner", "", getTok(), function(c, r)
+    if c >= 200 and c < 300 then
+      local ok, arr = pcall(function() return JSONArray(r) end)
+      if ok and arr then
+        setSt("Connected", "#4ADE80")
+        local n = arr.length()
+        local p = mkPage(); local ttl = forUp and "Select Repository" or "View Repos"
+        local h, t = mkHdr(ttl, "Total Repositories: " .. tostring(n)); p.addView(h)
+        local sv, b = mkBody()
+        if n == 0 then
+          local tvEmpty = TextView(ui)
+          tvEmpty.setText("No repositories found.")
+          tvEmpty.setTextColor(Color.parseColor("#CBD5E1"))
+          tvEmpty.setTextSize(15); tvEmpty.setPadding(0, dp(20), 0, dp(20))
+          b.addView(tvEmpty)
+        else
+          for i = 0, n - 1 do
+            local ro = arr.optJSONObject(i)
+            if ro then
+              local rn = ro.optString("name", "")
+              local vis = ro.optBoolean("private", false) and "Private" or "Public"
+              local dt = fmtDate(ro.optString("created_at", ""))
+              -- Single line format: Repository <Name>, <Public/Private>, Created <Date>
+              local lbl = "Repository " .. rn .. ", " .. vis .. ", Created " .. dt
+              local rb = mkRow(lbl)
+              onClick(rb, function()
+                if forUp then startUpload(repoOwner(ro), rn) else openRepoOpts(ro) end
+              end)
+              b.addView(rb)
+            end
+          end
+        end
+        p.addView(sv, LinearLayout.LayoutParams(-1, 0, 1.0))
+        addGoBackBar(p)
+        local announceMsg = doneMsg or (ttl .. " opened. Total " .. tostring(n) .. " repositories.")
+        if replaceTop then repScr(p, t, ttl, announceMsg) else pushScr(p, t, ttl, announceMsg) end
+        return
+      end
+    end
+    setSt("Load Failed", "#F87171"); toast("Could not load repositories. Error HTTP " .. tostring(c))
+  end)
+end
+
+local function patchRepo(own, rn, js, okMsg, popsBackToList)
+  toast("Updating repository, please wait")
+  ghReq("PATCH", API .. "/repos/" .. own .. "/" .. rn, js, getTok(), function(c)
+    if c >= 200 and c < 300 then
+      setSt(okMsg, "#4ADE80")
+      popSilent(popsBackToList)
+      openRepos(false, true, okMsg)
+    else
+      toast("Repository update failed. Error HTTP " .. tostring(c))
+    end
+  end)
+end
+
+openRepoOpts = function(ro)
+  local own, rn = repoOwner(ro), ro.optString("name", "")
+  local pv = ro.optBoolean("private", false)
+  local dt = fmtDate(ro.optString("created_at", ""))
+  local url = ro.optString("html_url", "https://github.com/" .. own .. "/" .. rn)
+  local p = mkPage()
+  local h, t = mkHdr("Repository " .. rn, (pv and "Private" or "Public") .. ", Created " .. dt)
+  p.addView(h)
+  local sv, b = mkBody()
+
+  local b1 = mkBtn("Open Repository", "#0284C7", false)
+  onClick(b1, function() openFiles(own, rn, "", false, nil) end); b.addView(b1)
+
+  local b2 = mkBtn("Rename Repository", "#0D9488", false)
+  onClick(b2, function()
+    local rp = mkPage(); local rh, rt = mkHdr("Rename Repository", rn); rp.addView(rh)
+    local rsv, rb = mkBody(); local et = mkInput("New Repository Name", false); et.setText(rn); rb.addView(et)
+    rp.addView(rsv, LinearLayout.LayoutParams(-1, 0, 1.0))
+    local rbar = mkBar(rp)
+    local bs = mkBtn("Save", "#059669", true)
+    onClick(bs, function()
+      local nn = trim(et.getText().toString())
+      if nn == "" then toast("Please enter a new repository name"); return end
+      if nn == rn then toast("Repository name is unchanged"); return end
+      local j = JSONObject(); j.put("name", nn)
+      patchRepo(own, rn, j.toString(), "Repository renamed to " .. nn .. " successfully", 2)
+    end)
+    local bc = mkBtn("Go Back", "#475569", true); onClick(bc, function() goBack() end)
+    rbar.addView(bs); rbar.addView(bc)
+    pushScr(rp, rt, "Rename Repository", "Rename Repository opened")
+  end); b.addView(b2)
+
+  local b3 = mkBtn(pv and "Make Public" or "Make Private", "#D97706", false)
+  onClick(b3, function()
+    local newState = (not pv) and "Private" or "Public"
+    local j = JSONObject(); j.put("private", not pv)
+    patchRepo(own, rn, j.toString(), "Repository " .. rn .. " changed to " .. newState .. " successfully", 1)
+  end); b.addView(b3)
+
+  local b4 = mkBtn("Copy Repo Link", "#334155", false)
+  onClick(b4, function() openLink("Repository Link", url, "Link copied successfully") end); b.addView(b4)
+
+  local b5 = mkBtn("Download Repository (ZIP)", "#059669", false)
+  onClick(b5, function()
+    toast("Downloading " .. rn .. ".zip, please wait")
+    setSt("Downloading " .. rn .. ".zip...", "#FACC15")
+    local tmp = File(ctx.getCacheDir(), "z_" .. tostring(System.currentTimeMillis()) .. ".zip").getAbsolutePath()
+    ghDl(API .. "/repos/" .. own .. "/" .. rn .. "/zipball", "application/vnd.github+json", getTok(), tmp, function(c, m)
+      if c >= 200 and c < 300 then
+        local ok, info = saveDl(tmp, rn .. ".zip", "application/zip")
+        if ok then
+          setSt("Downloaded: " .. rn .. ".zip", "#4ADE80")
+          toastL(rn .. ".zip downloaded successfully")
+        else
+          setSt("Save Failed", "#F87171")
+          toastL("Could not save " .. rn .. ".zip: " .. tostring(info))
+        end
+      else
+        pcall(function() File(tmp).delete() end)
+        setSt("Download Failed", "#F87171")
+        toastL("Download failed: " .. tostring(m))
+      end
+    end)
+  end); b.addView(b5)
+
+  local b6 = mkBtn("Delete Repository", "#DC2626", false)
+  onClick(b6, function()
+    openConfirm("Delete Repository", 'Permanently delete repository "' .. rn .. '" from GitHub?', "Confirm Delete", "#DC2626", function()
+      toast("Deleting repository " .. rn .. ", please wait")
+      ghReq("DELETE", API .. "/repos/" .. own .. "/" .. rn, "", getTok(), function(c)
+        if c >= 200 and c < 300 then
+          setSt("Deleted: " .. rn, "#4ADE80")
+          popSilent(2)
+          openRepos(false, true, "Repository " .. rn .. " deleted successfully")
+        else
+          toast("Could not delete repository. Error HTTP " .. tostring(c))
+        end
+      end)
+    end)
+  end); b.addView(b6)
+
+  p.addView(sv, LinearLayout.LayoutParams(-1, 0, 1.0))
+  addGoBackBar(p)
+  pushScr(p, t, rn, "Repository " .. rn .. " options opened")
+end
+
+local function putFile(own, rn, fp, txt, sha, msg, fld, pops, successToast)
+  toast("Saving file, please wait")
+  local u = API .. "/repos/" .. own .. "/" .. rn .. "/contents/" .. encPath(fp)
+  local function go(s)
+    local j = JSONObject(); j.put("message", msg)
+    j.put("content", Base64.encodeToString(String(txt).getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP))
+    if s and s ~= "" then j.put("sha", s) end
+    ghReq("PUT", u, j.toString(), getTok(), function(c)
+      if c >= 200 and c < 300 then
+        popSilent(pops)
+        openFiles(own, rn, fld, true, successToast)
+      else
+        toast("Could not save file. Error HTTP " .. tostring(c))
+      end
+    end)
+  end
+  if sha and sha ~= "" then go(sha)
+  else
+    ghReq("GET", u, "", getTok(), function(c, r)
+      local f = ""
+      if c >= 200 and c < 300 then pcall(function() f = JSONObject(r).optString("sha", "") end) end
+      go(f)
+    end)
+  end
+end
+
+openFiles = function(own, rn, fld, rep, doneMsg)
+  if not rep then toast("Loading files, please wait") end
+  local u = API .. "/repos/" .. own .. "/" .. rn .. "/contents" .. (fld ~= "" and ("/" .. encPath(fld)) or "")
+  ghReq("GET", u, "", getTok(), function(c, r)
+    local arr = (c == 404) and JSONArray() or nil
+    if c >= 200 and c < 300 then pcall(function() arr = JSONArray(r) end) end
+    if not arr then toast("Could not load files. Error HTTP " .. tostring(c)); return end
+    local n = arr.length()
+    local p = mkPage(); local ttl = (fld == "") and rn or (rn .. "/" .. fld)
+    local h, t = mkHdr(ttl, "Total Files: " .. tostring(n)); p.addView(h)
+    local sv, b = mkBody()
+    if n == 0 then
+      local tvEmpty = TextView(ui)
+      tvEmpty.setText("This folder is empty.")
+      tvEmpty.setTextColor(Color.parseColor("#CBD5E1"))
+      tvEmpty.setTextSize(15); tvEmpty.setPadding(0, dp(20), 0, dp(20))
+      b.addView(tvEmpty)
+    else
+      for i = 0, n - 1 do
+        local o = arr.optJSONObject(i)
+        if o then
+          local tp, nm = o.optString("type", "file"), o.optString("name", "")
+          local rb = mkRow(tp == "dir" and ("[Folder] " .. nm) or (nm .. " (" .. fmtSz(o.optLong("size", 0)) .. ")"))
+          onClick(rb, function()
+            if tp == "dir" then openFiles(own, rn, o.optString("path", ""), false, nil)
+            else openFileOpts(own, rn, fld, o) end
+          end)
+          b.addView(rb)
+        end
+      end
+    end
+    p.addView(sv, LinearLayout.LayoutParams(-1, 0, 1.0))
+    local bar = mkBar(p)
+    local bc = mkBtn("Create File", "#0284C7", true)
+    onClick(bc, function()
+      -- Create File: ONLY 1 Edit Box for File Name
+      local cp = mkPage(); local ch, ct = mkHdr("Create File", ttl); cp.addView(ch)
+      local csv, cb = mkBody()
+      local en = mkInput("File Name", false)
+      cb.addView(en)
+      cp.addView(csv, LinearLayout.LayoutParams(-1, 0, 1.0))
+      local cbar = mkBar(cp)
+      local bo = mkBtn("Create", "#059669", true)
+      onClick(bo, function()
+        local nm = trim(en.getText().toString())
+        if nm == "" then toast("Please enter a file name"); return end
+        local fp = (fld == "") and nm or (fld .. "/" .. nm)
+        putFile(own, rn, fp, "", "", "Create " .. nm, fld, 1, "File " .. nm .. " created successfully")
+      end)
+      local bx = mkBtn("Go Back", "#475569", true); onClick(bx, function() goBack() end)
+      cbar.addView(bo); cbar.addView(bx)
+      pushScr(cp, ct, "Create File", "Create File opened")
+    end)
+    local bBack = mkBtn("Go Back", "#475569", true); onClick(bBack, function() goBack() end)
+    bar.addView(bc); bar.addView(bBack)
+    local announceMsg = doneMsg or (ttl .. " opened. Total " .. tostring(n) .. " items.")
+    if rep then repScr(p, t, ttl, announceMsg) else pushScr(p, t, ttl, announceMsg) end
+  end)
+end
+
+openFileOpts = function(own, rn, fld, fo)
+  local nm, fp = fo.optString("name", ""), fo.optString("path", fo.optString("name", ""))
+  local sha, du, hu = fo.optString("sha", ""), fo.optString("download_url", ""), fo.optString("html_url", "")
+  local p = mkPage(); local h, t = mkHdr(nm, fmtSz(fo.optLong("size", 0))); p.addView(h)
+  local sv, b = mkBody()
+
+  local b1 = mkBtn("Edit File", "#0284C7", false)
+  onClick(b1, function()
+    toast("Loading " .. nm .. ", please wait")
+    ghReq("GET", API .. "/repos/" .. own .. "/" .. rn .. "/contents/" .. encPath(fp), "", getTok(), function(c, r)
+      if c < 200 or c >= 300 then toast("Could not load file. Error HTTP " .. tostring(c)); return end
+      local ok, s, tx, big = pcall(function()
+        local o = JSONObject(r); local b64 = o.optString("content", ""):gsub("[\r\n]", "")
+        if b64 == "" and o.optLong("size", 0) > 0 then return "", "", true end
+        return o.optString("sha", ""), String(Base64.decode(b64, Base64.DEFAULT), StandardCharsets.UTF_8).toString(), false
+      end)
+      if not ok then toast("Could not read file content"); return end
+      if big then toastL("File is too large to edit. Please use Download File instead."); return end
+      local ep = mkPage(); local eh, et = mkHdr("Edit: " .. nm); ep.addView(eh)
+      local esv, eb = mkBody(); local ed = mkInput("", true); ed.setText(tx); eb.addView(ed)
+      ep.addView(esv, LinearLayout.LayoutParams(-1, 0, 1.0))
+      local ebar = mkBar(ep)
+      local bs = mkBtn("Save File", "#059669", true)
+      onClick(bs, function()
+        putFile(own, rn, fp, ed.getText().toString(), s, "Update " .. nm, fld, 2, "File " .. nm .. " saved successfully")
+      end)
+      local bx = mkBtn("Go Back", "#475569", true); onClick(bx, function() goBack() end)
+      ebar.addView(bs); ebar.addView(bx)
+      pushScr(ep, et, "Edit " .. nm, "Edit " .. nm .. " opened")
+    end)
+  end); b.addView(b1)
+
+  local b2 = mkBtn("Rename File", "#0D9488", false)
+  onClick(b2, function()
+    local rp = mkPage(); local rh, rt = mkHdr("Rename File", nm); rp.addView(rh)
+    local rsv, rb = mkBody(); local et = mkInput("New File Name", false); et.setText(nm); rb.addView(et)
+    rp.addView(rsv, LinearLayout.LayoutParams(-1, 0, 1.0))
+    local rbar = mkBar(rp)
+    local bs = mkBtn("Save", "#059669", true)
+    onClick(bs, function()
+      local nn = trim(et.getText().toString())
+      if nn == "" then toast("Please enter a new file name"); return end
+      if nn == nm then toast("File name is unchanged"); return end
+      toast("Renaming file to " .. nn .. ", please wait")
+      local ou = API .. "/repos/" .. own .. "/" .. rn .. "/contents/" .. encPath(fp)
+      local nu = API .. "/repos/" .. own .. "/" .. rn .. "/contents/" .. encPath((fld == "") and nn or (fld .. "/" .. nn))
+      ghReq("GET", ou, "", getTok(), function(gc, gb)
+        if gc < 200 or gc >= 300 then toast("Rename failed. Error HTTP " .. tostring(gc)); return end
+        local ok, os, b64 = pcall(function() local o = JSONObject(gb); return o.optString("sha", ""), o.optString("content", ""):gsub("[\r\n]", "") end)
+        if not ok then toast("Could not read file for rename"); return end
+        local cj = JSONObject(); cj.put("message", "Rename to " .. nn); cj.put("content", b64)
+        ghReq("PUT", nu, cj.toString(), getTok(), function(pc)
+          if pc < 200 or pc >= 300 then toast("Rename failed. Error HTTP " .. tostring(pc)); return end
+          local dj = JSONObject(); dj.put("message", "Remove old file"); dj.put("sha", os)
+          ghReq("DELETE", ou, dj.toString(), getTok(), function()
+            popSilent(2)
+            openFiles(own, rn, fld, true, "File renamed to " .. nn .. " successfully")
+          end)
+        end)
+      end)
+    end)
+    local bx = mkBtn("Go Back", "#475569", true); onClick(bx, function() goBack() end)
+    rbar.addView(bs); rbar.addView(bx)
+    pushScr(rp, rt, "Rename File", "Rename File opened")
+  end); b.addView(b2)
+
+  local b3 = mkBtn("Copy File Link", "#334155", false)
+  onClick(b3, function() openLink("File Link", du ~= "" and du or hu, "Link copied successfully") end); b.addView(b3)
+
+  local b4 = mkBtn("Download File", "#059669", false)
+  onClick(b4, function()
+    toast("Downloading " .. nm .. ", please wait")
+    local tmp = File(ctx.getCacheDir(), "f_" .. tostring(System.currentTimeMillis())).getAbsolutePath()
+    local dlApi = (sha ~= "")
+      and (API .. "/repos/" .. own .. "/" .. rn .. "/git/blobs/" .. sha)
+      or (API .. "/repos/" .. own .. "/" .. rn .. "/contents/" .. encPath(fp))
+    ghDl(dlApi, "application/vnd.github.v3.raw", getTok(), tmp, function(c, m)
+      if c >= 200 and c < 300 then
+        local ok, info = saveDl(tmp, nm, "application/octet-stream")
+        if ok then
+          setSt("Downloaded: " .. nm, "#4ADE80")
+          toastL(nm .. " downloaded successfully")
+        else
+          toastL("Could not save " .. nm .. ": " .. tostring(info))
+        end
+      else
+        pcall(function() File(tmp).delete() end)
+        toastL("Download failed: " .. tostring(m))
+      end
+    end)
+  end); b.addView(b4)
+
+  local b5 = mkBtn("Delete File", "#DC2626", false)
+  onClick(b5, function()
+    openConfirm("Delete File", 'Permanently delete file "' .. nm .. '"?', "Confirm Delete", "#DC2626", function()
+      toast("Deleting " .. nm .. ", please wait")
+      local j = JSONObject(); j.put("message", "Delete " .. nm); j.put("sha", sha)
+      ghReq("DELETE", API .. "/repos/" .. own .. "/" .. rn .. "/contents/" .. encPath(fp), j.toString(), getTok(), function(c)
+        if c >= 200 and c < 300 then
+          popSilent(2)
+          openFiles(own, rn, fld, true, nm .. " deleted successfully")
+        else
+          toast("Could not delete file. Error HTTP " .. tostring(c))
+        end
+      end)
+    end)
+  end); b.addView(b5)
+
+  p.addView(sv, LinearLayout.LayoutParams(-1, 0, 1.0))
+  addGoBackBar(p)
+  pushScr(p, t, nm, nm .. " file options opened")
+end
+
+local function hasStor()
+  local ok, res = pcall(function()
+    if Build.VERSION.SDK_INT >= 30 and not Environment.isExternalStorageManager() then return false end
+    local r = Environment.getExternalStorageDirectory()
+    return r ~= nil and r.exists() and r.listFiles() ~= nil
+  end)
+  return ok and res
+end
+
+local function cntMap(t) local c = 0; for _ in pairs(t) do c = c + 1 end; return c end
+
+local function doUpload(own, rn, list)
+  local tot, okC, tk = #list, 0, getTok()
+  setSt("Uploading 0/" .. tostring(tot) .. "...", "#FACC15")
+  toast("Uploading " .. tostring(tot) .. " files to " .. rn .. " in background")
+  local function step(i)
+    if closed then return end
+    if i > tot then
+      setSt("Uploaded " .. tostring(okC) .. "/" .. tostring(tot) .. " to " .. rn, okC == tot and "#4ADE80" or "#FACC15")
+      if okC == tot then
+        toastL("Upload completed successfully. " .. tostring(okC) .. " files uploaded to " .. rn)
+      else
+        toastL("Upload finished. " .. tostring(okC) .. " of " .. tostring(tot) .. " files uploaded.")
+      end
+      return
+    end
+    local f = list[i]; local fn = f.getName()
+    setSt("Uploading " .. tostring(i) .. "/" .. tostring(tot) .. ": " .. fn, "#38BDF8")
+    ghUp(f.getAbsolutePath(), fn, own, rn, encPath(fn), tk, function(c)
+      if c >= 200 and c < 300 then okC = okC + 1 end
+      step(i + 1)
+    end)
+  end
+  step(1)
+end
+
+startUpload = function(own, rn)
+  if not hasStor() then
+    openConfirm("Phone Storage Access", "Allow All Files Access to browse phone folders.", "Allow Access", "#0284C7", function()
+      if isSvc then closeExt(nil) end
+      if not pcall(function()
+        local i = Intent("android.settings.MANAGE_APP_ALL_FILES_ACCESS_PERMISSION")
+        i.setData(Uri.parse("package:" .. ctx.getPackageName())); i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK); ctx.startActivity(i)
+      end) then
+        pcall(function()
+          local i = Intent("android.settings.MANAGE_ALL_FILES_ACCESS_PERMISSION")
+          i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK); ctx.startActivity(i)
+        end)
+      end
+      toastL("Enable All Files Access, then reopen extension")
+    end)
+    return
+  end
+  openFolder(own, rn, Environment.getExternalStorageDirectory(), {})
+end
+
+openFolder = function(own, rn, dir, sel)
+  local raw = dir.listFiles()
+  if not raw then toast("Cannot read this folder"); return end
+  local ent, n = {}, Array.getLength(raw)
+  for i = 0, n - 1 do
+    local f = Array.get(raw, i)
+    if f and f.getName():sub(1, 1) ~= "." then ent[#ent + 1] = f end
+  end
+  table.sort(ent, function(a, b)
+    local ad, bd = a.isDirectory(), b.isDirectory()
+    if ad ~= bd then return ad end
+    return a.getName():lower() < b.getName():lower()
+  end)
+
+  local rp = Environment.getExternalStorageDirectory().getAbsolutePath()
+  local ttl = (dir.getAbsolutePath() == rp) and "Phone Storage" or dir.getName()
+  local p = mkPage()
+  local h, t, ts = mkHdr(ttl, "Selected: " .. tostring(cntMap(sel)) .. " | Repo: " .. rn); p.addView(h)
+  local sv, b = mkBody(); local bDone = nil
+
+  for i = 1, #ent do
+    local f = ent[i]; local fn, isD, k = f.getName(), f.isDirectory(), f.getAbsolutePath()
+    local rb = mkRow(isD and ("[Folder] " .. fn) or ((sel[k] and "[Checked] " or "") .. fn),
+      (not isD and sel[k]) and "#065F46" or "#1E293B", (not isD and sel[k]) and "#10B981" or "#334155")
+    onClick(rb, function()
+      if isD then openFolder(own, rn, f, sel)
+      else
+        if sel[k] then sel[k] = nil; rb.setText(fn); rb.setBackground(bg("#1E293B", "#334155"))
+          toast("Unchecked " .. fn .. ". " .. tostring(cntMap(sel)) .. " selected.")
+        else sel[k] = f; rb.setText("[Checked] " .. fn); rb.setBackground(bg("#065F46", "#10B981"))
+          toast("Checked " .. fn .. ". " .. tostring(cntMap(sel)) .. " selected.")
+        end
+        local c = cntMap(sel)
+        if ts then ts.setText("Selected: " .. tostring(c) .. " | Repo: " .. rn) end
+        if bDone then bDone.setText("Done (" .. tostring(c) .. ")") end
+      end
+    end)
+    b.addView(rb)
+  end
+  p.addView(sv, LinearLayout.LayoutParams(-1, 0, 1.0))
+
+  local bar = mkBar(p)
+  bDone = mkBtn("Done (" .. tostring(cntMap(sel)) .. ")", "#059669", true)
+  local bBack = mkBtn("Go Back", "#334155", true)
+  local bCan = mkBtn("Cancel", "#475569", true)
+  onClick(bDone, function()
+    local ls = {}; for _, f in pairs(sel) do ls[#ls + 1] = f end
+    if #ls == 0 then toast("Please select at least one file"); return end
+    table.sort(ls, function(a, b) return a.getName():lower() < b.getName():lower() end)
+    local ln = { "Upload " .. tostring(#ls) .. ' file(s) to "' .. rn .. '"?\n' }
+    for i = 1, math.min(#ls, 10) do ln[#ln + 1] = "- " .. ls[i].getName() end
+    if #ls > 10 then ln[#ln + 1] = "...and " .. tostring(#ls - 10) .. " more" end
+    openConfirm("Confirm Upload", table.concat(ln, "\n"), "OK", "#059669", function()
+      toRoot(nil); doUpload(own, rn, ls)
+    end)
+  end)
+  onClick(bBack, function() goBack() end)
+  onClick(bCan, function() toRoot("Upload canceled") end)
+  bar.addView(bDone); bar.addView(bBack); bar.addView(bCan)
+  pushScr(p, t, ttl, ttl .. " opened")
+end
+
+renderRoot(nil)
+dlg = Dialog(ui, themeId)
+dlg.requestWindowFeature(Window.FEATURE_NO_TITLE)
+dlg.setContentView(root)
+dlg.setCancelable(false)
+dlg.setOnDismissListener(DialogInterface.OnDismissListener{ onDismiss = function() closed = true end })
+dlg.setOnKeyListener(DialogInterface.OnKeyListener{
+  onKey = function(d, kc, ev)
+    if kc == KeyEvent.KEYCODE_BACK and ev.getAction() == KeyEvent.ACTION_UP then
+      local ok = pcall(function() if not goBack() then closeExt("US GitHub Admin Panel closed") end end)
+      if not ok then closeExt(nil) end
+      return true
+    end
+    return false
+  end
+})
+
+local win = dlg.getWindow()
+if win then
+  if isSvc then
+    local ok = false
+    if Build.VERSION.SDK_INT >= 22 then ok = pcall(function() win.setType(WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY) end) end
+    if not ok and Build.VERSION.SDK_INT >= 26 then ok = pcall(function() win.setType(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY) end) end
+    if not ok then pcall(function() win.setType(WindowManager.LayoutParams.TYPE_SYSTEM_ALERT) end) end
+  end
+  pcall(function()
+    win.clearFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
+    win.clearFlags(WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM)
+    win.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+    win.setLayout(-1, -1)
+    win.setBackgroundDrawable(ColorDrawable(Color.parseColor("#0F172A")))
+  end)
+end
+dlg.show()
+if win then
+  pcall(function()
+    win.clearFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
+    win.clearFlags(WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM)
+  end)
+end
+if #stkF >= 1 then
+  focusAndAnnounce(stkF[#stkF], getTok() == "" and "GitHub Login opened" or "US GitHub Admin Panel opened")
+end
  
